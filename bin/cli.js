@@ -117,6 +117,12 @@ Usage:
   claude-code-bridge uninstall-service      Remove the system service
   claude-code-bridge --help                 Show this help
   claude-code-bridge --version               Print the installed version
+  claude-bridge-cli  exec show              What the panel's ▶ Run section may run on THIS machine
+  claude-bridge-cli  exec on | off          Allow / refuse running commands from the panel (default: off)
+  claude-bridge-cli  exec free on | off     Allow / refuse FREE-TEXT commands (default: off, named only)
+  claude-bridge-cli  exec add <name> "<cmd>" Add a named command (ONE quoted argument; the button the panel shows)
+  claude-bridge-cli  exec remove <name>     Remove a named command
+  claude-bridge-cli  exec set <key> <value> cwd | timeout_s (1..90) | max_output_bytes | shell
 
 Options:
   --port <n>              HTTP port for the local bridge (default: 8091)
@@ -153,6 +159,9 @@ function env(key, def) {
 
 function main() {
   const args = process.argv.slice(2);
+  // `exec …` dispatches FIRST: its arguments are a command line, and `exec add
+  // disk df -h` must not be read as `--help` (CodeRabbit, 2026-11-04).
+  if (args[0] === "exec") { execCommand(args.slice(1)); return; }
   if (args.includes("--version") || args.includes("-v") || args[0] === "version") {
     console.log(require("../package.json").version);
     process.exit(0);
@@ -426,6 +435,97 @@ function uninstallService() {
     } catch {}
     console.log("[bridge] Service removed (Linux).");
   }
+}
+
+// ▶ `exec …` — the ONLY writer of <dataDir>/exec.json besides a text editor.
+// Turning the runner on is an act on this machine, on purpose: no bridge route
+// writes this file, so nothing a browser tab (or a message a tab relays) can do
+// enables it. See lib/bridge.js execConfig for the file's contract.
+function execCommand(argv) {
+  const { _exec } = require("../lib/bridge");
+  const file = _exec.execConfigPath();
+  // ⚠️ ONLY a missing file is "no config yet". A typo or an unreadable file
+  // must STOP before any write — `exec on` on a damaged file used to replace it
+  // with `{enabled:true}` and silently drop every named command (CodeRabbit).
+  const load = () => {
+    let text;
+    try { text = fs.readFileSync(file, "utf8"); }
+    catch (e) {
+      if (e && e.code === "ENOENT") return {};
+      console.error(`cannot read ${file}: ${e.message}`); process.exit(2);
+    }
+    if (!text.trim()) return {};
+    try {
+      const v = JSON.parse(text);
+      if (v && typeof v === "object" && !Array.isArray(v)) return v;
+      throw new Error("top level is not a JSON object");
+    } catch (e) {
+      console.error(`${file} is not valid exec config (${e.message}). Fix it or move it aside first.`); process.exit(2);
+    }
+  };
+  const save = (o) => { fs.writeFileSync(file, JSON.stringify(o, null, 2) + "\n", { mode: 0o600 }); };
+  const show = () => {
+    const v = _exec.execConfigView(_exec.execConfig());
+    console.log(`exec on this machine: ${v.enabled ? "ON" : "OFF"}${v.enabled ? "" : " (" + v.why_off + ")"}`);
+    console.log(`free text: ${v.free_text ? "ON" : "off (named commands only)"}`);
+    console.log(`cwd: ${v.cwd}   timeout: ${v.timeout_s} s   output cap: ${v.max_output_bytes} B/stream   shell: ${v.shell || "platform default"}`);
+    console.log(`file: ${v.config_path}`);
+    // while OFF the server offers nothing, but the FILE may hold commands — show
+    // those, labelled, so `exec add` before `exec on` does not read as lost
+    const fileCmds = v.enabled ? v.commands : (() => { try { const o = JSON.parse(fs.readFileSync(file, "utf8")); return Array.isArray(o.commands) ? o.commands.filter((c) => c && c.name && c.cmd) : []; } catch { return []; } })();
+    if (!fileCmds.length) console.log("named commands: (none)");
+    else if (!v.enabled) console.log(`named commands in the file (offered once exec is on): ${fileCmds.length}`);
+    for (const c of fileCmds) console.log(`  ▶ ${c.name}  →  ${c.cmd}${c.cwd ? "   (in " + c.cwd + ")" : ""}`);
+  };
+  const [sub, ...rest] = argv;
+  if (!sub || sub === "show" || sub === "status") { show(); return; }   // show reports an unreadable file itself
+  const o = load();
+  if (sub === "on" || sub === "off") { o.enabled = sub === "on"; save(o); show(); return; }
+  if (sub === "free") {
+    if (rest[0] !== "on" && rest[0] !== "off") { console.error("usage: exec free on|off"); process.exit(2); }
+    o.free_text = rest[0] === "on"; save(o); show(); return;
+  }
+  if (sub === "add") {
+    // ⚠️ THE COMMAND IS ONE QUOTED ARGUMENT. The shell strips quotes before argv
+    // reaches us, so joining words would save `grep a b f` for `grep "a b" f` and
+    // run a different command (CodeRabbit). More than one word is refused by name.
+    const name = String(rest[0] || "").trim(); const cmd = String(rest[1] || "").trim();
+    if (!name || !cmd || rest.length > 2) {
+      console.error('usage: exec add <name> "<command>"   — quote the whole command as ONE argument, e.g. exec add logs "journalctl -u x -n 40"');
+      process.exit(2);
+    }
+    // the host's own limits, applied HERE so the saved value is the effective one
+    // (the server would silently truncate a longer name/cmd and drop a 65th command)
+    const L = _exec.EXEC_LIMITS;
+    if (name.length > L.name_max_chars) { console.error(`exec add: the name is longer than ${L.name_max_chars} chars`); process.exit(2); }
+    if (cmd.length > L.cmd_max_chars) { console.error(`exec add: the command is longer than ${L.cmd_max_chars} chars`); process.exit(2); }
+    o.commands = (Array.isArray(o.commands) ? o.commands : []).filter((c) => !(c && c.name === name));
+    if (o.commands.length >= L.commands_max) { console.error(`exec add: this machine already lists ${L.commands_max} commands (the host offers at most that many) — remove one first`); process.exit(2); }
+    o.commands.push({ name, cmd }); save(o); show(); return;
+  }
+  if (sub === "remove" || sub === "rm") {
+    const name = String(rest[0] || "").trim();
+    o.commands = (Array.isArray(o.commands) ? o.commands : []).filter((c) => !(c && c.name === name));
+    save(o); show(); return;
+  }
+  if (sub === "set") {
+    const key = rest[0], value = rest.slice(1).join(" ");
+    if (!["cwd", "timeout_s", "max_output_bytes", "shell"].includes(key)) { console.error("usage: exec set cwd|timeout_s|max_output_bytes|shell <value>"); process.exit(2); }
+    if (key === "timeout_s" || key === "max_output_bytes") {
+      // validated HERE, in range, so the file never holds a value the host would
+      // silently clamp (NaN serialises as null; "" is 0) — CodeRabbit, 2026-11-04
+      const n = Number(value);
+      const [lo, hi] = _exec.EXEC_LIMITS[key];
+      if (!value.trim() || !Number.isFinite(n) || n < lo || n > hi) {
+        console.error(`exec set ${key}: expected a number from ${lo} to ${hi}`); process.exit(2);
+      }
+      o[key] = Math.floor(n);
+    } else {
+      o[key] = value;
+    }
+    save(o); show(); return;
+  }
+  console.error(`unknown exec subcommand: ${sub}`); process.exit(2);
 }
 
 main();
